@@ -1,11 +1,6 @@
 # Badi (बाढी) — Flood Response Route Intelligence
 
 > Autonomous flood triage agent for Nepal mountain roads, powered by FalkorDB.
->
-> Built for the **WeMakeDevs × FalkorDB "Graph Hacks: Context for AI Agents" Hackathon**.
->
-> - **Track 01**: Agents That Act on Connected Data
-> - **Track 02**: Agent Memory and Coordination
 
 ---
 

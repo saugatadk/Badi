@@ -39,6 +39,7 @@ def test_import_replaces_the_graph():
 
 
 def test_seed_loads_the_full_bridge_survey():
+    assert run_query("MATCH (b:Bridge) RETURN count(DISTINCT b.id)") == [[58]]
     assert dict(run_query("MATCH (b:Bridge) RETURN b.status, count(b)")) == {
         "Washed out": 39,
         "Damaged": 4,

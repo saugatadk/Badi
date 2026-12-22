@@ -235,6 +235,23 @@ def initial_status(road: RoadRecord) -> RoadStatus:
     return status
 
 
+def _distinct_bridges(dataset: Dataset) -> list[dict[str, Any]]:
+    """Lists each named bridge once, with an id no other bridge has.
+
+    A bridge may appear on its own and on several roads. The standalone survey entry wins.
+    Ids are checked because the bundled survey reuses some of them for different bridges.
+    """
+    bridges: dict[str, dict[str, Any]] = {}
+    used_ids: set[str] = set()
+    for bridge in [*dataset.bridges, *(b for road in dataset.road_segments for b in road.bridges)]:
+        if bridge.name in bridges:
+            continue
+        bridge_id = bridge.id if bridge.id and bridge.id not in used_ids else new_id("bridge")
+        used_ids.add(bridge_id)
+        bridges[bridge.name] = {**bridge.model_dump(), "id": bridge_id}
+    return list(bridges.values())
+
+
 def _write_dataset(dataset: Dataset) -> None:
     timestamp = utc_now()
     _write_all("CREATE (:Source {id: x.id, name: x.name, url: x.url, license: x.license})", dataset.sources)
@@ -249,14 +266,10 @@ def _write_dataset(dataset: Dataset) -> None:
         "  importance_weight: x.importance_weight})-[:AT_LOCATION]->(l)",
         dataset.facilities,
     )
-    # A bridge may be listed on its own and on a road. The standalone survey entry wins.
     _write_all(
-        "MERGE (b:Bridge {name: x.name}) ON CREATE SET b.id = x.id, b.status = x.status, "
-        "  b.location = x.location, b.district = x.district, b.lat = x.lat, b.lon = x.lon",
-        [
-            {**bridge.model_dump(), "id": bridge.id or new_id("bridge")}
-            for bridge in [*dataset.bridges, *(b for road in dataset.road_segments for b in road.bridges)]
-        ],
+        "CREATE (:Bridge {id: x.id, name: x.name, status: x.status, location: x.location, "
+        "  district: x.district, lat: x.lat, lon: x.lon})",
+        _distinct_bridges(dataset),
     )
 
     locations = {location.id: location for location in dataset.locations}

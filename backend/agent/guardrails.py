@@ -3,9 +3,8 @@
 import re
 
 BOUNDARY_REFUSAL = (
-    "Boundary Restriction: Badi only evaluates mapped topological connectivity "
-    "and recorded observations inside FalkorDB. It cannot verify physical terrain safety, "
-    "casualties, or unmapped hazards."
+    "Badi can't answer that. It only knows the mapped road network and the reports filed about it. "
+    "It has no information on casualties, can't promise that a place is safe, and can't send aircraft."
 )
 OUT_OF_SCOPE = (
     "This question is outside Badi's scope. Badi only evaluates road connectivity, infrastructure damage "

@@ -109,27 +109,27 @@ def _explain(
     dependents: list[SettlementAccess],
     facilities: list[str],
 ) -> str:
-    targets = ", ".join(facilities[:2])
-    if lifelines:
-        names = ", ".join(s.settlement_name for s in lifelines[:3])
-        households = sum(s.households for s in lifelines)
+    served = lifelines or dependents
+    if served:
+        role = "The only route left" if lifelines else "One of the possible routes"
         reason = (
-            f"Cut-edge bottleneck: Sole remaining lifeline for {len(lifelines)} settlement(s) "
-            f"({names} - {households} households) to {targets}."
-        )
-    elif dependents:
-        names = ", ".join(s.settlement_name for s in dependents[:3])
-        reason = (
-            f"Key feeder bypass: Affects alternate transit for {len(dependents)} settlement(s) "
-            f"({names}) connecting to {targets}."
+            f"{role} to healthcare for {_listing([s.settlement_name for s in served])} "
+            f"({sum(s.households for s in served):,} households). Leads to {_listing(facilities)}."
         )
     else:
-        reason = f"Unverified corridor segment ({status}); no settlement without verified access depends on it."
+        reason = "No settlement is waiting on this road for access to healthcare."
     if is_bridge:
-        reason += " High risk: Flood-prone bridge structure."
+        reason += " Includes a flood-prone bridge."
     if status == "disputed":
-        reason += " High urgency: Conflicting reports require resolution."
+        reason += " Field reports conflict."
     return reason
+
+
+def _listing(names: list[str], shown: int = 3) -> str:
+    """Joins names for a sentence: "A", "A and B", "A, B, C and 2 more"."""
+    hidden = len(names) - shown
+    parts = [*names[:shown], f"{hidden} more"] if hidden > 0 else names
+    return " and ".join([", ".join(parts[:-1]), parts[-1]]) if len(parts) > 1 else "".join(parts)
 
 
 def list_missions() -> list[Mission]:

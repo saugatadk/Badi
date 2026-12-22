@@ -3,7 +3,9 @@
 from typing import Any
 
 STATE_LABELS = {
-    "VERIFIED_ACCESS": "Verified passable",
+    "verified_passable": "Verified passable",
+    "unknown": "Unconfirmed",
+    "VERIFIED_ACCESS": "Verified access",
     "NEEDS_RECON": "Needs reconnaissance",
     "ISOLATED_ON_MAP": "Isolated",
     "NO_MAPPED_ROUTE": "No mapped route",
@@ -16,8 +18,12 @@ def label(status: str) -> str:
     return STATE_LABELS.get(status, status.replace("_", " ").capitalize())
 
 
+def _count(number: int, noun: str) -> str:
+    return f"{number:,} {noun}" if number == 1 else f"{number:,} {noun}s"
+
+
 def _households(count: int) -> str:
-    return f"{count:,} households"
+    return _count(count, "household")
 
 
 def unresolved(result: dict[str, Any]) -> str:
@@ -72,12 +78,13 @@ def road_impact(result: dict[str, Any]) -> str:
             for s in result["affected_settlements"]
         ]
         lines.append(
-            f"\n{result['affected_count']} settlement(s), {_households(result['total_households_affected'])}, "
-            f"lose access quality. {result['isolated_count']} would have no usable route left."
+            f"\nThat affects {_count(result['affected_count'], 'settlement')} and "
+            f"{_households(result['total_households_affected'])}. "
+            f"Settlements with no usable route left: {result['isolated_count']}."
         )
     else:
         lines.append("- No settlement's healthcare access gets worse, because other routes remain.")
-    lines.append(f"{result['settlements_using_road']} settlement(s) have at least one route over this road.")
+    lines.append(f"Settlements with at least one route over this road: {result['settlements_using_road']}.")
     return "\n".join(lines)
 
 
@@ -90,7 +97,7 @@ def road_condition(result: dict[str, Any]) -> str:
         lines.append(f"- Latest report, {latest['source_name']}, {latest['timestamp'][:16]} UTC: {latest['note']}")
     else:
         lines.append("- No field reports recorded")
-    lines.append(f"- {result['settlements_using_road']} settlement(s) have at least one route over this road")
+    lines.append(f"- Settlements with at least one route over it: {result['settlements_using_road']}")
     return "\n".join(lines)
 
 

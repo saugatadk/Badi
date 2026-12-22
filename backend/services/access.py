@@ -96,7 +96,7 @@ def _assess(rows: list[list[Any]]) -> dict[str, SettlementAccess]:
             reason = f"Verified passable route available to {verified[0].facility_name} ({verified[0].total_km} km)"
         elif potential:
             state = "NEEDS_RECON"
-            reason = f"No verified paths. {len(potential)} potential route(s) require physical reconnaissance"
+            reason = f"No confirmed route. Possible routes that still need scouting: {len(potential)}"
         elif location_id in mapped:
             state = "ISOLATED_ON_MAP"
             reason = "Every mapped route to a healthcare facility crosses a road reported blocked"

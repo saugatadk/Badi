@@ -39,7 +39,7 @@ def test_road_shared_by_every_route_is_the_sole_lifeline():
     )
     assert ranked[0].road_id == "trunk"
     assert ranked[0].sole_lifeline_count == 1
-    assert "Sole remaining lifeline" in ranked[0].reason
+    assert "The only route left" in ranked[0].reason
     assert {m.road_id: m.sole_lifeline_count for m in ranked[1:]} == {"left": 0, "right": 0}
 
 

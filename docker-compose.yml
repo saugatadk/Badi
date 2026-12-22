@@ -1,13 +1,14 @@
 services:
   falkordb:
-    image: falkordb/falkordb:latest
+    image: falkordb/falkordb:6.4.0
     container_name: badi-falkordb
+    # Reachable from this computer only: the database has no password by default.
     ports:
-      - "6379:6379"
-      - "3000:3000"
+      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:3000:3000"
     volumes:
-      - falkordb_data:/data
-    restart: unless-stopped
+      - falkordb_data:/var/lib/falkordb/data
+    restart: "no"
 
 volumes:
   falkordb_data:

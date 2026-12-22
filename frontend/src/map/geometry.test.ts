@@ -16,6 +16,8 @@ test("labels avoid neighbouring places", () => {
   const all = [west, middle, east] as Location[];
   expect(all.map((location) => labelSide(location, all))).toEqual(["left", "above", "right"]);
   expect(labelSide(west as Location, [west as Location])).toBe("right");
+  // A place further north is not in the way.
+  expect(labelSide(west as Location, [west as Location, place("n", 85.29, 28.1)])).toBe("right");
 });
 
 test("bounds cover places and road bends", () => {

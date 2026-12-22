@@ -1,10 +1,11 @@
 """Parsing and validation of imported networks. No database involved."""
 
 import json
+import tomllib
 
 import pytest
 
-from backend import config
+from backend import __version__, config
 from backend.errors import InvalidDatasetError
 from backend.ingest import initial_status, parse_dataset
 
@@ -92,3 +93,8 @@ def test_imported_roads_are_passable_only_on_ground_evidence(observation, expect
     road = {**ROAD, "status": "verified_passable", "initial_observation": observation}
     dataset = parse_dataset({"locations": [A, B], "roads": [road]})
     assert initial_status(dataset.road_segments[0]) == expected
+
+
+def test_package_version_matches_the_project_file():
+    project = tomllib.loads((config.BASE_DIR / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert project["version"] == __version__

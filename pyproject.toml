@@ -62,7 +62,6 @@ markers = ["integration: needs a running FalkorDB"]
 
 [tool.coverage.run]
 source = ["backend", "scripts", "agent_cli"]
-omit = ["scripts/convert_blog_to_docx.py"]
 
 [tool.coverage.report]
 show_missing = true

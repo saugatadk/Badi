@@ -18,25 +18,19 @@ export function nearestRoad(roads: Road[], point: Point): Road | undefined {
   return best?.road;
 }
 
-/** Places closer together than this, about 6 km, would have overlapping labels when zoomed out. */
-const CROWDED_DEGREES = 0.055;
+/** A label can run into another place that is about level with it and at most this far away. */
+const LABEL_WIDTH_DEGREES = 0.06;
+const LABEL_HEIGHT_DEGREES = 0.02;
 
-/** Puts a place's label on the side facing away from its closest neighbour, or above if both sides are taken. */
+/** Picks the side of a place where its name does not run into a neighbour. */
 export function labelSide(location: Location, others: Location[]): "left" | "right" | "above" {
-  const neighbours = others
-    .filter(({ id }) => id !== location.id)
-    .map((other) => ({
-      isEast: other.lon > location.lon,
-      distance: scaledDistance([location.lon, location.lat], [other.lon, other.lat]),
-    }))
-    .sort((a, b) => a.distance - b.distance);
-  const closest = neighbours[0];
-  if (!closest) return "right";
-  const isCrowded = neighbours.some(
-    ({ isEast, distance }) => isEast !== closest.isEast && distance < CROWDED_DEGREES,
-  );
-  if (isCrowded) return "above";
-  return closest.isEast ? "left" : "right";
+  const offsets = others
+    .filter(({ id, lat }) => id !== location.id && Math.abs(lat - location.lat) < LABEL_HEIGHT_DEGREES)
+    .map(({ lon }) => lon - location.lon);
+  const isTakenRight = offsets.some((offset) => offset >= 0 && offset < LABEL_WIDTH_DEGREES);
+  const isTakenLeft = offsets.some((offset) => offset <= 0 && offset > -LABEL_WIDTH_DEGREES);
+  if (!isTakenRight) return "right";
+  return isTakenLeft ? "above" : "left";
 }
 
 /** The south-west and north-east corners of everything on the map. */

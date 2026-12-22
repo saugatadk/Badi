@@ -49,3 +49,16 @@ Thumbs.db
 .agents
 agents/
 skills-lock.json
+
+# Personal drafts and media, kept out of the repository
+/BLOG_POST.docx
+/BLOG_POST.md
+/DEMO_VIDEO_SCRIPT.md
+/badi_hero_banner.jpg
+
+# Tooling caches, frontend build
+.mypy_cache/
+.ruff_cache/
+coverage.xml
+node_modules/
+*.tsbuildinfo

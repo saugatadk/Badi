@@ -1,374 +1,272 @@
-import json
-from datetime import datetime, timezone
-from pathlib import Path
+"""HTTP API and web UI.
 
-import redis.exceptions
-from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+Reading is open. Every endpoint that writes, or that can spend money on Gemini, requires
+the operator token.
+"""
+
+import json
+import logging
+from collections.abc import Awaitable, Callable
+from typing import Annotated, Any
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend.agent import execute_agent_query
-from backend.graph import FalkorDBUnavailableError, get_graph, ping_falkordb
-from backend.ingest import import_dataset, resolve_default_file
-from backend.missions import get_ranked_missions
+from backend import __version__, agent, config
+from backend.errors import (
+    ConflictError,
+    GraphUnavailableError,
+    InvalidDatasetError,
+    InvalidReportError,
+    NotFoundError,
+)
+from backend.graph import ping, record_queries
+from backend.ingest import import_dataset, import_file
 from backend.models import (
-    AddObservationRequest,
     AgentQueryRequest,
     AgentQueryResponse,
-    EpisodicMemoryModel,
     GraphImportResponse,
     GraphWipeResponse,
-    MissionModel,
+    Memory,
+    Mission,
     NetworkResponse,
+    ObservationRequest,
+    ObservationResponse,
     RoadEvidenceResponse,
     SettlementAccessResponse,
 )
-from backend.queries import (
-    add_observation_and_sync,
-    classify_settlement_access,
-    find_potential_paths,
-    find_verified_paths,
-    get_decision_chain,
-    get_episodic_memories,
-    get_network_snapshot,
-    get_road_evidence,
-    wipe_falkordb_graph,
-)
-from scripts.seed_falkordb import seed_falkordb
+from backend.security import require_operator
+from backend.services import access, memory, missions, network
+from backend.services.clock import utc_now
+from backend.services.observations import record_observation
 
-DEFAULT_OPS_SESSION = "ops_session"
+logger = logging.getLogger(__name__)
+
+MAX_IMPORT_BYTES = 10 * 1024 * 1024
+DEMO_ROAD_ID = "road_syabru_dhunche"
+
+CONTENT_SECURITY_POLICY = "; ".join(
+    [
+        "default-src 'self'",
+        "script-src 'self'",
+        # MapLibre positions markers with inline styles.
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data: blob: https://server.arcgisonline.com",
+        "connect-src 'self' https://server.arcgisonline.com",
+        "worker-src 'self' blob:",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "form-action 'self'",
+        "frame-ancestors 'none'",
+    ]
+)
+API_DOCS_PATHS = ("/docs", "/redoc")
+
+OPERATOR = [Depends(require_operator)]
 
 app = FastAPI(
-    title="Badi (बाढी) - Flood Reconnaissance & Graph Triage",
-    description="FalkorDB Graph Engine for Disaster Response in Nepal",
-    version="1.0.0",
+    title="Badi",
+    description="Graph-backed route intelligence for flood response in Nepal's Trishuli corridor.",
+    version=__version__,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-# Global exception handlers for database connectivity issues
-@app.exception_handler(FalkorDBUnavailableError)
-async def falkordb_unavailable_handler(request: Request, exc: FalkorDBUnavailableError):
-    return JSONResponse(
-        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-        content={"detail": exc.detail, "error": "FalkorDBUnavailable"},
+if config.CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=config.CORS_ORIGINS,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Authorization", "Content-Type"],
     )
 
 
-@app.exception_handler(redis.exceptions.ConnectionError)
-async def redis_connection_error_handler(request: Request, exc: redis.exceptions.ConnectionError):
-    return JSONResponse(
-        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-        content={
-            "detail": "FalkorDB is unreachable at localhost:6379. Graph database service is required.",
-            "error": "RedisConnectionError",
-            "message": str(exc),
-        },
-    )
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "same-origin"
+    # Swagger UI loads its own assets from a CDN, so the policy does not apply to it.
+    if not request.url.path.startswith(API_DOCS_PATHS):
+        response.headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
+    return response
 
 
-@app.exception_handler(redis.exceptions.TimeoutError)
-async def redis_timeout_error_handler(request: Request, exc: redis.exceptions.TimeoutError):
-    return JSONResponse(
-        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-        content={
-            "detail": "FalkorDB connection timed out at localhost:6379.",
-            "error": "RedisTimeoutError",
-        },
-    )
+def _map_error(error: type[Exception], status_code: int) -> None:
+    async def handler(_request: Request, exc: Exception) -> JSONResponse:
+        return JSONResponse(status_code=status_code, content={"detail": str(exc)})
+
+    app.add_exception_handler(error, handler)
 
 
-def require_falkordb() -> bool:
-    """Dependency verifying FalkorDB connectivity for protected endpoints."""
-    ping_falkordb()
-    return True
+_map_error(NotFoundError, status.HTTP_404_NOT_FOUND)
+_map_error(ConflictError, status.HTTP_409_CONFLICT)
+_map_error(InvalidReportError, 422)
+_map_error(InvalidDatasetError, 422)
+_map_error(GraphUnavailableError, status.HTTP_503_SERVICE_UNAVAILABLE)
+
+
+# Reading
 
 
 @app.get("/api/health")
-def health_check() -> dict:
-    """Pings FalkorDB (RETURN 1). Returns 503 if unreachable."""
-    try:
-        ping_falkordb()
-        return {
-            "status": "healthy",
-            "falkordb": "connected",
-            "graph": "badi_trishuli_graph",
-            "mode": "live_falkordb",
-        }
-    except Exception as e:
-        raise FalkorDBUnavailableError(f"FalkorDB health check failed: {str(e)}")
+def health() -> dict[str, str]:
+    """Returns 503 if the graph database cannot answer a query."""
+    ping()
+    return {"status": "healthy", "falkordb": "connected", "graph": config.FALKORDB_GRAPH}
 
 
-@app.get("/api/network", response_model=NetworkResponse, dependencies=[Depends(require_falkordb)])
-def get_network():
-    """Returns all Location, Facility, RoadSegment geometries and settlement access classifications."""
-    return get_network_snapshot()
+@app.get("/api/network")
+def read_network() -> NetworkResponse:
+    """Everything on the map: locations with their healthcare access, roads, and totals."""
+    return network.get_network()
 
 
-@app.get("/api/bridges", dependencies=[Depends(require_falkordb)])
-def get_bridges() -> dict:
-    """Returns surveyed bridge points with damage assessments from FalkorDB as GeoJSON."""
-    graph = get_graph()
-    bridge_result = graph.query("MATCH (b:Bridge) RETURN b ORDER BY b.name ASC")
-    features = []
-    if bridge_result and bridge_result.result_set:
-        for row in bridge_result.result_set:
-            props = row[0].properties
-            features.append({
-                "type": "Feature",
-                "properties": {
-                    "id": props.get("id", ""),
-                    "name": props.get("name", ""),
-                    "status": props.get("status", "Unknown"),
-                    "location": props.get("location", ""),
-                    "district": props.get("district", ""),
-                },
-                "geometry": {
-                    "type": "Point",
-                    "coordinates": [float(props.get("lon", 0.0)), float(props.get("lat", 0.0))],
-                },
-            })
+@app.get("/api/bridges")
+def read_bridges() -> dict[str, Any]:
+    """Surveyed bridges as GeoJSON."""
     return {
         "type": "FeatureCollection",
-        "features": features,
+        "features": [
+            {
+                "type": "Feature",
+                "properties": bridge.model_dump(exclude={"lat", "lon"}),
+                "geometry": {"type": "Point", "coordinates": [bridge.lon, bridge.lat]},
+            }
+            for bridge in network.list_bridges()
+        ],
     }
 
 
-@app.get("/api/missions", response_model=list[MissionModel], dependencies=[Depends(require_falkordb)])
-def get_missions():
-    """Returns prioritized reconnaissance missions from FalkorDB."""
-    return get_ranked_missions()
+@app.get("/api/missions")
+def read_missions() -> list[Mission]:
+    """Reconnaissance missions, highest priority first."""
+    return missions.list_missions()
 
 
-@app.get("/api/roads/{road_id}", response_model=RoadEvidenceResponse, dependencies=[Depends(require_falkordb)])
-def get_road_details(road_id: str):
-    """Returns evidence chain and downstream dependent settlements for a road."""
-    try:
-        data = get_road_evidence(road_id)
-        return RoadEvidenceResponse(
-            road=data["road"],
-            endpoints=data["endpoints"],
-            observations=data["observations"],
-            memories=data["memories"],
-            affected_settlements=data["affected_settlements"],
-            cypher_executed=data["cypher_executed"],
-        )
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+@app.get("/api/roads/{road_id}")
+def read_road(road_id: str) -> RoadEvidenceResponse:
+    """A road's reports, and the settlements that would lose access without it."""
+    with record_queries() as queries:
+        evidence = network.get_road_evidence(road_id)
+    return RoadEvidenceResponse(**evidence.model_dump(), cypher_executed="\n\n".join(queries))
 
 
-@app.get("/api/roads/{road_id}/decision-chain", dependencies=[Depends(require_falkordb)])
-def get_road_decision_chain(road_id: str):
-    """Returns the unified graph chain connecting sources, observations, missions, and infrastructure."""
-    try:
-        return get_decision_chain(road_id)
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+@app.get("/api/roads/{road_id}/decision-chain")
+def read_decision_chain(road_id: str) -> dict[str, Any]:
+    """Who reported what about a road, and which decisions and missions followed."""
+    return network.get_decision_chain(road_id)
 
 
-@app.get("/api/settlements/{settlement_id}/access", response_model=SettlementAccessResponse, dependencies=[Depends(require_falkordb)])
-def get_settlement_access(settlement_id: str):
-    """Returns verified and potential paths to healthcare facilities with Cypher metadata."""
-    graph = get_graph()
-    settlement_res = graph.query("MATCH (s:Location {id: $id}) RETURN s", {"id": settlement_id})
-    if not settlement_res or not settlement_res.result_set:
-        raise HTTPException(status_code=404, detail=f"Settlement '{settlement_id}' not found")
-
-    settlement_props = settlement_res.result_set[0][0].properties
-    state, reason, verified_paths, potential_paths = classify_settlement_access(settlement_id)
-    _, verified_cypher = find_verified_paths(settlement_id)
-    _, potential_cypher = find_potential_paths(settlement_id)
-
-    return SettlementAccessResponse(
-        settlement_id=settlement_id,
-        settlement_name=settlement_props.get("name", settlement_id),
-        households=int(settlement_props.get("households", 0)),
-        district=settlement_props.get("district", ""),
-        access_state=state,
-        access_reason=reason,
-        verified_paths=verified_paths,
-        potential_paths=potential_paths,
-        cypher_executed=f"-- Verified Paths:\n{verified_cypher}\n\n-- Potential Paths:\n{potential_cypher}",
-    )
+@app.get("/api/settlements/{settlement_id}/access")
+def read_settlement_access(settlement_id: str) -> SettlementAccessResponse:
+    """Verified and unverified routes from a settlement to healthcare."""
+    with record_queries() as queries:
+        result = access.assess_settlement(settlement_id)
+    return SettlementAccessResponse(**result.model_dump(), cypher_executed="\n\n".join(queries))
 
 
-@app.post("/api/observations", dependencies=[Depends(require_falkordb)])
-def add_observation(payload: AddObservationRequest):
-    """Adds field observation, updates graph status, logs episodic memory, and re-ranks missions."""
-    return add_observation_and_sync(
-        road_id=payload.road_id,
-        reported_status=payload.reported_status,
-        note=payload.note,
-        source_id=payload.source_id,
-        is_simulated=payload.is_simulated,
-        override=payload.override,
-    )
-
-
-@app.post("/api/demo/trigger-landslide", dependencies=[Depends(require_falkordb)])
-def trigger_landslide_demo():
-    """Simulates a major landslide on road_syabru_dhunche to demonstrate dynamic graph updates."""
-    observation_result = add_observation_and_sync(
-        road_id="road_syabru_dhunche",
-        reported_status="blocked",
-        note="Simulated massive debris flow blocks Syabrubesi-Dhunche main corridor",
-        source_id="src_ndrrma",
-        is_simulated=True,
-        override=False,
-        session_id="landslide_demo",
-        agent_role="DisasterSimulator",
-    )
-    return {
-        "event": "landslide_simulated",
-        "affected_road": "road_syabru_dhunche",
-        "result": observation_result,
-    }
-
-
-@app.post("/api/demo/reset", dependencies=[Depends(require_falkordb)])
-def reset_graph_demo():
-    """Resets FalkorDB graph to baseline seed state."""
-    seed_falkordb()
-    return {"status": "success", "message": "FalkorDB graph reset to baseline seed state."}
-
-
-@app.post("/api/graph/wipe", response_model=GraphWipeResponse, dependencies=[Depends(require_falkordb)])
-def wipe_graph_endpoint():
-    """Resets the graph database by deleting all nodes and relationships."""
-    wipe_result = wipe_falkordb_graph()
-    return GraphWipeResponse(
-        status=wipe_result["status"],
-        nodes_deleted=wipe_result["nodes_deleted"],
-        is_empty=True,
-        timestamp=wipe_result["timestamp"],
-    )
-
-
-@app.post("/api/graph/import-json", response_model=GraphImportResponse, dependencies=[Depends(require_falkordb)])
-async def import_topology_json(
-    request: Request,
-    sample: bool = False,
-):
-    """Imports disaster topology into FalkorDB from a sample file or upload."""
-    try:
-        if sample:
-            import_summary = import_dataset(clear_existing=True)
-        else:
-            body = await request.body()
-            if body and body.strip():
-                try:
-                    payload_dict = json.loads(body.decode("utf-8"))
-                    import_summary = import_dataset(data_dict=payload_dict, clear_existing=True)
-                except json.JSONDecodeError as jde:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail=f"Invalid JSON payload: {str(jde)}",
-                    )
-            else:
-                import_summary = import_dataset(clear_existing=True)
-
-        imported_counts = import_summary.get("imported_counts", {})
-        return GraphImportResponse(
-            status="success",
-            message=(
-                f"Successfully imported {imported_counts.get('locations', 0)} locations, "
-                f"{imported_counts.get('road_segments', 0)} road lifelines, and "
-                f"{imported_counts.get('bridges', 0)} surveyed bridges into FalkorDB."
-            ),
-            imported_counts=imported_counts,
-            timestamp=datetime.now(timezone.utc).isoformat(),
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Failed to import topology JSON into FalkorDB: {str(e)}",
-        )
+@app.get("/api/memory")
+def read_memories(limit: Annotated[int, Query(ge=1, le=200)] = 50) -> list[Memory]:
+    """Logged events, newest first."""
+    return memory.list_memories(limit=limit)
 
 
 @app.get("/api/graph/sample-download")
-def download_sample_dataset():
-    """Serves the Trishuli flood dataset as an attachment."""
-    path = resolve_default_file()
-    return FileResponse(
-        path=str(path),
-        media_type="application/json",
-        filename="trishuli_flood_dataset.json",
+def download_sample() -> FileResponse:
+    """The bundled Trishuli dataset, as a template for your own."""
+    return FileResponse(config.DATASET_FILE, media_type="application/json", filename=config.DATASET_FILE.name)
+
+
+# Writing
+
+
+@app.get("/api/auth/check", dependencies=OPERATOR, status_code=status.HTTP_204_NO_CONTENT)
+def check_token() -> None:
+    """Succeeds only with a valid operator token, so that the UI can test one."""
+
+
+@app.post("/api/observations", dependencies=OPERATOR)
+def create_observation(payload: ObservationRequest) -> ObservationResponse:
+    """Records a field report, updates the road, and re-ranks missions."""
+    return record_observation(
+        payload.road_id,
+        payload.reported_status,
+        payload.note,
+        payload.source_id,
+        override=payload.override,
+        is_simulated=payload.is_simulated,
+        session_id=payload.session_id,
     )
 
 
-@app.get("/api/memory", response_model=list[EpisodicMemoryModel], dependencies=[Depends(require_falkordb)])
-def get_memory_feed(limit: int = 50):
-    """Returns episodic memory timeline stored in FalkorDB."""
-    return get_episodic_memories(limit=limit)
+@app.post("/api/agent/query", dependencies=OPERATOR)
+def query_agent(payload: AgentQueryRequest) -> AgentQueryResponse:
+    """Answers a question from the graph. Road reports come back as proposals to confirm."""
+    return agent.answer(payload.prompt, payload.session_id)
 
 
-@app.post("/api/agent/query", response_model=AgentQueryResponse, dependencies=[Depends(require_falkordb)])
-def agent_query(payload: AgentQueryRequest):
-    """Executes grounded multi-agent query over FalkorDB with guardrail checks."""
-    return execute_agent_query(payload.prompt, session_id=payload.session_id or DEFAULT_OPS_SESSION)
+@app.post("/api/demo/trigger-landslide", dependencies=OPERATOR)
+def trigger_landslide() -> ObservationResponse:
+    """Simulates a landslide that blocks the Syabrubesi–Dhunche highway."""
+    return record_observation(
+        DEMO_ROAD_ID,
+        "blocked",
+        "Simulated: debris flow blocks the Syabrubesi–Dhunche main corridor",
+        "src_ndrrma",
+        override=True,
+        is_simulated=True,
+        session_id="landslide_demo",
+        agent_role="DisasterSimulator",
+    )
 
 
-# PMTiles partial content endpoint
-FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
-PMTILES_PATH = FRONTEND_DIR / "vendor" / "hot_flood_npl.pmtiles"
+@app.post("/api/demo/reset", dependencies=OPERATOR)
+def reset_graph() -> GraphImportResponse:
+    """Replaces the graph with the bundled dataset."""
+    return _import_response(import_file())
 
 
-@app.get("/vendor/hot_flood_npl.pmtiles")
-async def serve_pmtiles(request: Request):
-    """Serves PMTiles with full HTTP 206 Partial Content byte-range support."""
-    if not PMTILES_PATH.exists():
-        raise HTTPException(status_code=404, detail="PMTiles file not found")
+@app.post("/api/graph/wipe", dependencies=OPERATOR)
+def wipe_graph() -> GraphWipeResponse:
+    """Deletes everything in the graph."""
+    return GraphWipeResponse(nodes_deleted=network.wipe_graph(), timestamp=utc_now())
 
-    file_size = PMTILES_PATH.stat().st_size
-    range_header = request.headers.get("range")
 
-    if not range_header or not range_header.startswith("bytes="):
-        with open(PMTILES_PATH, "rb") as f:
-            data = f.read()
-        return Response(
-            content=data,
-            media_type="application/octet-stream",
-            headers={"Accept-Ranges": "bytes", "Content-Length": str(file_size)},
-        )
+@app.post("/api/graph/import-json", dependencies=OPERATOR)
+async def import_graph(request: Request, sample: bool = False) -> GraphImportResponse:
+    """Replaces the graph with the posted dataset, or with the bundled one if ``sample`` is set.
 
-    # Parse byte range header
+    The existing graph is kept unless the new one is valid and fully loaded.
+    """
+    if sample:
+        return _import_response(await run_in_threadpool(import_file))
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_IMPORT_BYTES:
+            raise HTTPException(413, "The dataset is larger than 10 MB.")
     try:
-        range_val = range_header.replace("bytes=", "").strip()
-        parts = range_val.split("-")
-        start = int(parts[0]) if parts[0] else 0
-        end = int(parts[1]) if len(parts) > 1 and parts[1] else file_size - 1
-        end = min(end, file_size - 1)
-        chunk_size = (end - start) + 1
-
-        with open(PMTILES_PATH, "rb") as f:
-            f.seek(start)
-            chunk = f.read(chunk_size)
-
-        return Response(
-            content=chunk,
-            status_code=206,
-            media_type="application/octet-stream",
-            headers={
-                "Content-Range": f"bytes {start}-{end}/{file_size}",
-                "Accept-Ranges": "bytes",
-                "Content-Length": str(chunk_size),
-                "ETag": f'"{file_size}"',
-                "Cache-Control": "public, max-age=3600",
-            },
-        )
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Invalid byte range request: {str(e)}")
+        raw = json.loads(body)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"The body is not valid JSON: {exc}") from exc
+    return _import_response(await run_in_threadpool(import_dataset, raw))
 
 
-if FRONTEND_DIR.exists():
-    app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")
+def _import_response(counts: dict[str, int]) -> GraphImportResponse:
+    return GraphImportResponse(
+        message=(
+            f"Imported {counts['locations']} locations, {counts['road_segments']} roads "
+            f"and {counts['bridges']} bridges."
+        ),
+        imported_counts=counts,
+        timestamp=utc_now(),
+    )
+
+
+FRONTEND_BUILD_DIR = config.FRONTEND_DIR / "dist"
+if FRONTEND_BUILD_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=FRONTEND_BUILD_DIR, html=True), name="frontend")
+else:
+    logger.warning("The web UI is not built. Run 'npm ci && npm run build' in frontend/ to enable it.")

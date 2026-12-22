@@ -1,0 +1,69 @@
+[project]
+name = "badi"
+version = "2.0.0"
+description = "Graph-backed route intelligence for flood response"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+    "falkordb>=1.8,<2",
+    "fastapi>=0.168,<1",
+    "google-genai>=3.12,<4",
+    # 2.x renamed FastMCP and changed other server APIs.
+    "mcp>=1.30,<2",
+    "pydantic>=2.14,<3",
+    "python-dotenv>=1.2.2,<2",
+    "redis>=7,<9",
+    "uvicorn[standard]>=0.58,<1",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28,<1",
+    "mypy>=1.19",
+    "pytest>=9.0.3",
+    "pytest-cov>=7",
+    "ruff>=0.15",
+]
+
+[tool.uv]
+# An application run from its checkout, not a library.
+package = false
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "C90", "BLE", "RUF"]
+# RUF001-003 flag the en dashes that are part of the road names.
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["backend", "scripts/seed_falkordb.py", "scripts/integrate_real_world_data.py", "agent_cli.py"]
+
+[[tool.mypy.overrides]]
+module = ["falkordb.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "--strict-markers"
+markers = ["integration: needs a running FalkorDB"]
+
+[tool.coverage.run]
+source = ["backend", "scripts", "agent_cli"]
+omit = ["scripts/convert_blog_to_docx.py"]
+
+[tool.coverage.report]
+show_missing = true
+exclude_also = ['if __name__ == "__main__":']

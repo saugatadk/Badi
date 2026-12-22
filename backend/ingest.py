@@ -1,574 +1,321 @@
-"""Ingestion module for the Badi disaster response system.
+"""Loads a road network into FalkorDB.
 
-Loads the Trishuli flood corridor dataset into FalkorDB, establishing
-topological relationships, facility links, bridge associations,
-observational sources, and computing initial recon missions.
+A dataset is normalised, validated, and written to a separate staging graph. The live
+graph is replaced in one step only after all of that has succeeded, so a bad file can
+never destroy existing data.
 """
 
-import argparse
 import json
 import logging
-from datetime import datetime, timezone
+import re
+from contextlib import suppress
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any
 
-from backend.config import FALKORDB_GRAPH
-from backend.graph import get_falkor_client
-from backend.missions import recompute_missions
+import redis.exceptions
+from pydantic import ValidationError
+
+from backend import config
+from backend.errors import InvalidDatasetError
+from backend.graph import get_client, run_query, use_graph
+from backend.models import Dataset, RoadRecord, RoadStatus
+from backend.services.clock import new_id, utc_now
+from backend.services.memory import record_memory
+from backend.services.missions import recompute_missions
+from backend.services.observations import SOURCE_NAMES, VERIFYING_SOURCES
 
 logger = logging.getLogger(__name__)
 
-DATA_DIR = Path(__file__).resolve().parent.parent / "data"
-DEFAULT_DATA_FILE = DATA_DIR / "trishuli_flood_dataset.json"
+FACILITY_TYPES = frozenset({"hospital", "clinic", "health_post", "facility_hub"})
+FACILITY_NAME = re.compile(r"\b(hospital|clinic|health post|medical)\b", re.IGNORECASE)
+MAX_REPORTED_PROBLEMS = 5
 
 
-def resolve_default_file() -> Path:
-    """Finds the first existing candidate dataset file in data directory."""
-    for candidate in [
-        DATA_DIR / "trishuli_flood_dataset.json",
-        DATA_DIR / "badi_trishuli_complete_dataset.json",
-        DATA_DIR / "trishuli_flood_network.json",
-    ]:
-        if candidate.exists():
-            return candidate
-    raise FileNotFoundError(f"No baseline flood dataset found in {DATA_DIR}")
+def import_file(path: Path | None = None) -> dict[str, int]:
+    """Replaces the graph with a dataset file, by default the bundled Trishuli network."""
+    path = path or config.DATASET_FILE
+    with open(path, encoding="utf-8") as handle:
+        return import_dataset(json.load(handle), label=path.name)
 
 
-def normalize_topology_dataset(raw: Any) -> dict[str, Any]:
-    """Normalizes arbitrary disaster JSON files into standard Badi topology format.
+def import_dataset(raw: Any, label: str = "uploaded JSON") -> dict[str, int]:
+    """Validates ``raw`` and replaces the graph with it. Returns the imported counts."""
+    dataset = parse_dataset(raw)
+    staging = f"{config.FALKORDB_GRAPH}__{new_id('staging')}"
+    connection = get_client().connection
+    try:
+        with use_graph(staging):
+            _write_dataset(dataset)
+            counts = {
+                "sources": len(dataset.sources),
+                "locations": len(dataset.locations),
+                "facilities": len(dataset.facilities),
+                "road_segments": len(dataset.road_segments),
+                "bridges": run_query("MATCH (b:Bridge) RETURN count(b)")[0][0],
+            }
+            record_memory(
+                "operator_import",
+                "Field Coordinator",
+                "GRAPH_IMPORT",
+                f"Imported road network from {label}: {counts['locations']} locations, "
+                f"{counts['road_segments']} roads, {counts['bridges']} bridges.",
+            )
+            counts["active_missions"] = len(recompute_missions())
+        connection.rename(staging, config.FALKORDB_GRAPH)
+    finally:
+        # A no-op after a successful rename. If the database went away, keep the original error.
+        with suppress(redis.exceptions.RedisError):
+            connection.delete(staging)
+    logger.info("Imported %s: %s", label, counts)
+    return counts
 
-    Handles standard Badi schemas, node-link formats, and GeoJSON FeatureCollections,
-    ensuring consistent keys for locations, facilities, road segments, and bridges.
-    """
+
+def parse_dataset(raw: Any) -> Dataset:
+    """Turns any supported JSON shape into a validated Dataset, without touching the database."""
+    try:
+        return Dataset.model_validate(normalize(raw))
+    except ValidationError as exc:
+        problems = [
+            f"{'.'.join(str(part) for part in error['loc']) or 'dataset'}: {error['msg']}" for error in exc.errors()
+        ]
+        shown = "; ".join(problems[:MAX_REPORTED_PROBLEMS])
+        extra = len(problems) - MAX_REPORTED_PROBLEMS
+        raise InvalidDatasetError(shown + (f"; and {extra} more" if extra > 0 else "")) from exc
+
+
+# Normalisation: accept Badi's own format, node-link graphs, and GeoJSON
+
+
+def normalize(raw: Any) -> dict[str, Any]:
+    """Maps the supported input shapes onto Badi's field names. Values are validated later."""
     if isinstance(raw, list):
-        raw_dict = {"nodes": raw}
-    elif isinstance(raw, dict):
-        raw_dict = raw
-    else:
-        return {"sources": [], "locations": [], "facilities": [], "road_segments": [], "bridges": []}
+        raw = {"nodes": raw}
+    if not isinstance(raw, dict):
+        raise InvalidDatasetError("Expected a JSON object with locations and roads")
 
-    locations_dict: dict[str, dict[str, Any]] = {}
-    roads_list: list[dict[str, Any]] = []
-    facilities_list: list[dict[str, Any]] = []
-    bridges_list: list[dict[str, Any]] = []
-    sources_list: list[dict[str, Any]] = []
+    points, lines = _split_geojson(raw.get("features"))
+    nodes = _first(raw, "locations", "nodes", "vertices", "settlements", "points") or []
+    edges = _first(raw, "road_segments", "roads", "edges", "links", "lines", "connections") or []
 
-    # Parse observational sources
-    for source_entry in raw_dict.get("sources", []):
-        if isinstance(source_entry, dict):
-            source_id = str(source_entry.get("id") or source_entry.get("source_id") or "src_custom")
-            sources_list.append({
-                "id": source_id,
-                "name": str(source_entry.get("name") or source_entry.get("label") or source_id),
-                "url": str(source_entry.get("url") or "local://import"),
-                "license": str(source_entry.get("license") or "Open Access"),
-            })
+    locations = [_normalize_location(entry) for entry in [*points, *_dicts(nodes)]]
+    roads = [_normalize_road(entry) for entry in [*lines, *_dicts(edges)]]
+    _add_line_endpoints(locations, roads)
 
-    # Ensure baseline operational sources are available
-    known_source_ids = {s["id"] for s in sources_list}
-    default_sources = [
-        {"id": "src_ndrrma", "name": "NDRRMA Nepal", "url": "https://ndrrma.gov.np", "license": "Open Data Nepal"},
-        {"id": "src_scout", "name": "Field Recon Scout", "url": "local://scout", "license": "Operational"},
-        {"id": "src_user", "name": "Field Community Report", "url": "local://user", "license": "Community"},
-        {"id": "src_operator", "name": "Emergency Operations Center", "url": "local://eoc", "license": "Operational"},
-    ]
-    for default_source in default_sources:
-        if default_source["id"] not in known_source_ids:
-            sources_list.append(default_source)
-            known_source_ids.add(default_source["id"])
+    facilities = raw.get("facilities") or _infer_facilities(locations)
+    return {
+        "sources": _with_known_sources(_dicts(raw.get("sources")), roads),
+        "locations": locations,
+        "facilities": facilities,
+        "road_segments": roads,
+        "bridges": raw.get("bridges") or [],
+        "building_damage_summary": raw.get("building_damage_summary"),
+    }
 
-    # Extract location or settlement node candidates
-    raw_nodes = (
-        raw_dict.get("locations")
-        or raw_dict.get("nodes")
-        or raw_dict.get("vertices")
-        or raw_dict.get("settlements")
-        or raw_dict.get("points")
-        or []
-    )
 
-    # Process GeoJSON features if present
-    features = raw_dict.get("features", [])
-    if isinstance(features, list) and features:
-        for feature in features:
-            if not isinstance(feature, dict):
-                continue
-            geometry = feature.get("geometry", {}) or {}
-            properties = feature.get("properties", {}) or {}
-            geom_type = geometry.get("type", "")
-            if geom_type == "Point":
-                coords = geometry.get("coordinates", [85.3, 28.1])
-                loc_id = str(properties.get("id") or properties.get("name") or f"loc_{len(locations_dict) + 1}")
-                locations_dict[loc_id] = {
-                    "id": loc_id,
-                    "name": str(properties.get("name") or properties.get("label") or loc_id),
-                    "type": str(properties.get("type") or "settlement"),
-                    "district": str(properties.get("district") or properties.get("adm2_name") or "Corridor"),
-                    "lat": float(coords[1]) if len(coords) >= 2 else 28.1,
-                    "lon": float(coords[0]) if len(coords) >= 2 else 85.3,
-                    "households": int(properties.get("households") or properties.get("population") or 0),
-                }
-            elif geom_type in ["LineString", "MultiLineString"]:
-                coords = geometry.get("coordinates", [])
-                if geom_type == "MultiLineString" and coords:
-                    coords = coords[0]
-                road_id = str(properties.get("id") or f"road_{len(roads_list) + 1}")
-                origin = str(properties.get("u") or properties.get("source") or properties.get("from") or f"pt_{road_id}_u")
-                dest = str(properties.get("v") or properties.get("target") or properties.get("to") or f"pt_{road_id}_v")
-                roads_list.append({
-                    "id": road_id,
-                    "name": str(properties.get("name") or road_id),
-                    "u": origin,
-                    "v": dest,
-                    "length_km": float(properties.get("length_km") or properties.get("length") or 2.0),
-                    "is_bridge": bool(properties.get("is_bridge", False)),
-                    "status": str(properties.get("status") or "unknown"),
-                    "coordinates": coords,
-                })
+def _first(entry: dict[str, Any], *keys: str) -> Any:
+    """Returns the first value that is present. Zero and False count as present."""
+    return next((entry[key] for key in keys if entry.get(key) not in (None, "")), None)
 
-    # Process standard node records
-    for index, node in enumerate(raw_nodes):
-        if not isinstance(node, dict):
-            continue
-        node_id = str(node.get("id") or node.get("_id") or node.get("node_id") or node.get("key") or node.get("name") or f"loc_{index + 1}")
-        name = str(node.get("name") or node.get("label") or node.get("title") or node_id)
 
-        lat = 28.1 + (index * 0.01)
-        lon = 85.3 + (index * 0.01)
-        if "lat" in node:
-            lat = float(node["lat"])
-        elif "latitude" in node:
-            lat = float(node["latitude"])
-        elif "y" in node:
-            lat = float(node["y"])
+def _dicts(value: Any) -> list[dict[str, Any]]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise InvalidDatasetError("Locations, roads and sources must be lists of objects")
+    return value
 
-        if "lon" in node:
-            lon = float(node["lon"])
-        elif "lng" in node:
-            lon = float(node["lng"])
-        elif "longitude" in node:
-            lon = float(node["longitude"])
-        elif "x" in node:
-            lon = float(node["x"])
 
-        if "coordinates" in node and isinstance(node["coordinates"], (list, tuple)) and len(node["coordinates"]) >= 2:
-            lon = float(node["coordinates"][0])
-            lat = float(node["coordinates"][1])
+def _without_none(entry: dict[str, Any]) -> dict[str, Any]:
+    """Drops missing fields so that model defaults apply."""
+    return {key: value for key, value in entry.items() if value is not None}
 
-        households = int(node.get("households") or node.get("household_count") or node.get("population") or node.get("pop") or 0)
-        district = str(node.get("district") or node.get("admin") or node.get("region") or node.get("municipality") or "Disaster Area")
-        node_type = str(node.get("type") or node.get("category") or node.get("role") or "settlement")
 
-        locations_dict[node_id] = {
-            "id": node_id,
-            "name": name,
-            "type": node_type,
-            "district": district,
+def _split_geojson(features: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    points, lines = [], []
+    for feature in _dicts(features):
+        geometry = feature.get("geometry") or {}
+        entry = {**(feature.get("properties") or {}), "coordinates": geometry.get("coordinates")}
+        if geometry.get("type") == "Point":
+            points.append(entry)
+        elif geometry.get("type") == "LineString":
+            lines.append(entry)
+        elif geometry.get("type") == "MultiLineString":
+            parts = entry["coordinates"] or [[]]
+            lines.append({**entry, "coordinates": [point for part in parts for point in part]})
+    return points, lines
+
+
+def _normalize_location(entry: dict[str, Any]) -> dict[str, Any]:
+    name = _first(entry, "name", "label", "title")
+    location_id = _first(entry, "id", "_id", "node_id", "key") or name
+    lat, lon = _first(entry, "lat", "latitude", "y"), _first(entry, "lon", "lng", "longitude", "x")
+    coordinates = entry.get("coordinates")
+    if isinstance(coordinates, list) and len(coordinates) >= 2:
+        lon, lat = coordinates[0], coordinates[1]
+    return _without_none(
+        {
+            "id": _as_text(location_id),
+            "name": _as_text(name or location_id),
+            "type": _first(entry, "type", "category", "role"),
+            "district": _first(entry, "district", "adm2_name", "admin", "region", "municipality"),
             "lat": lat,
             "lon": lon,
-            "households": households,
+            # Population is deliberately not used here: it is not a household count.
+            "households": _first(entry, "households", "household_count"),
         }
-
-    # Extract road segments and connectivity
-    raw_edges = (
-        raw_dict.get("road_segments")
-        or raw_dict.get("roads")
-        or raw_dict.get("edges")
-        or raw_dict.get("links")
-        or raw_dict.get("lines")
-        or raw_dict.get("connections")
-        or []
     )
 
-    for edge in raw_edges:
-        if not isinstance(edge, dict):
-            continue
-        origin = str(edge.get("u") or edge.get("source") or edge.get("from") or edge.get("start") or edge.get("from_id") or edge.get("node1") or "")
-        dest = str(edge.get("v") or edge.get("target") or edge.get("to") or edge.get("end") or edge.get("to_id") or edge.get("node2") or "")
-        if not origin or not dest:
-            continue
 
-        road_id = str(edge.get("id") or edge.get("road_id") or edge.get("edge_id") or f"road_{origin}_{dest}")
-        name = str(edge.get("name") or edge.get("label") or edge.get("title") or f"{origin} to {dest}")
-
-        # Synthesize missing endpoint locations so edges are never orphaned
-        if origin not in locations_dict:
-            locations_dict[origin] = {
-                "id": origin,
-                "name": origin.replace("_", " ").title(),
-                "type": "settlement",
-                "district": "Disaster Area",
-                "lat": 28.1 + (len(locations_dict) * 0.01),
-                "lon": 85.3 + (len(locations_dict) * 0.01),
-                "households": 0,
-            }
-        if dest not in locations_dict:
-            locations_dict[dest] = {
-                "id": dest,
-                "name": dest.replace("_", " ").title(),
-                "type": "settlement",
-                "district": "Disaster Area",
-                "lat": 28.1 + (len(locations_dict) * 0.01),
-                "lon": 85.3 + (len(locations_dict) * 0.01),
-                "households": 0,
-            }
-
-        coords = edge.get("coordinates") or edge.get("coords")
-        if not coords or not isinstance(coords, list):
-            coords = [
-                [locations_dict[origin]["lon"], locations_dict[origin]["lat"]],
-                [locations_dict[dest]["lon"], locations_dict[dest]["lat"]],
-            ]
-
-        roads_list.append({
+def _normalize_road(entry: dict[str, Any]) -> dict[str, Any]:
+    u = _as_text(_first(entry, "u", "source", "from", "start", "from_id", "node1"))
+    v = _as_text(_first(entry, "v", "target", "to", "end", "to_id", "node2"))
+    road_id = _as_text(_first(entry, "id", "road_id", "edge_id")) or f"road_{u}_{v}"
+    return _without_none(
+        {
             "id": road_id,
-            "name": name,
-            "u": origin,
-            "v": dest,
-            "length_km": float(edge.get("length_km") or edge.get("length") or edge.get("distance") or edge.get("weight") or 2.5),
-            "is_bridge": bool(edge.get("is_bridge", False)),
-            "status": str(edge.get("status") or "unknown"),
-            "coordinates": coords,
-            "bridges": edge.get("bridges", []),
-            "initial_observation": edge.get("initial_observation"),
-        })
-
-    # Extract or infer medical facilities for evacuation pathfinding
-    raw_facilities = raw_dict.get("facilities", [])
-    facility_location_ids = set()
-    for facility_entry in raw_facilities:
-        if isinstance(facility_entry, dict):
-            facility_id = str(facility_entry.get("id") or f"fac_{len(facilities_list) + 1}")
-            loc_id = str(facility_entry.get("location_id") or facility_entry.get("location") or "")
-            if loc_id and loc_id in locations_dict:
-                facilities_list.append({
-                    "id": facility_id,
-                    "name": str(facility_entry.get("name") or locations_dict[loc_id]["name"]),
-                    "location_id": loc_id,
-                    "type": str(facility_entry.get("type") or "hospital"),
-                    "importance_weight": float(facility_entry.get("importance_weight") or 1.5),
-                })
-                facility_location_ids.add(loc_id)
-
-    # Detect medical facilities from location names/types if none provided explicitly
-    if not facilities_list:
-        for loc in locations_dict.values():
-            l_name = loc["name"].lower()
-            l_type = loc["type"].lower()
-            if any(k in l_name for k in ["hospital", "clinic", "health", "aid", "medical"]) or \
-               l_type in ["hospital", "clinic", "health_post", "facility_hub"]:
-                facilities_list.append({
-                    "id": f"fac_{loc['id']}",
-                    "name": loc["name"],
-                    "location_id": loc["id"],
-                    "type": "hospital",
-                    "importance_weight": 1.5,
-                })
-                facility_location_ids.add(loc["id"])
-
-    # If still no facilities, assign first location as default emergency hub
-    if not facilities_list and locations_dict:
-        first_loc = next(iter(locations_dict.values()))
-        facilities_list.append({
-            "id": f"fac_{first_loc['id']}",
-            "name": f"{first_loc['name']} Emergency Hub",
-            "location_id": first_loc["id"],
-            "type": "hospital",
-            "importance_weight": 1.0,
-        })
-
-    # Extract bridge structures
-    raw_bridges = raw_dict.get("bridges", [])
-    for bridge_entry in raw_bridges:
-        if isinstance(bridge_entry, dict):
-            bridge_id = str(bridge_entry.get("id") or f"bridge_{len(bridges_list) + 1}")
-            bridges_list.append({
-                "id": bridge_id,
-                "name": str(bridge_entry.get("name") or bridge_id),
-                "status": str(bridge_entry.get("status") or "unknown"),
-                "location": str(bridge_entry.get("location") or ""),
-                "district": str(bridge_entry.get("district") or ""),
-                "lat": float(bridge_entry.get("lat") or 28.1),
-                "lon": float(bridge_entry.get("lon") or 85.3),
-            })
-
-    return {
-        "sources": sources_list,
-        "locations": list(locations_dict.values()),
-        "facilities": facilities_list,
-        "road_segments": roads_list,
-        "bridges": bridges_list,
-        "initial_episodic_memory": raw_dict.get("initial_episodic_memory"),
-    }
-
-
-def import_dataset(
-    file_path: Optional[Union[Path, str]] = None,
-    data_dict: Optional[dict[str, Any]] = None,
-    clear_existing: bool = True,
-) -> dict[str, Any]:
-    """Imports a disaster topology dataset into FalkorDB and computes initial missions."""
-    target_name = "in-memory-json"
-    if data_dict is not None:
-        raw_data = data_dict
-    else:
-        target_file = Path(file_path) if file_path else resolve_default_file()
-        if not target_file.exists():
-            target_file = resolve_default_file()
-        target_name = target_file.name
-        logger.info("Loading unified dataset from %s...", target_file.name)
-        with open(target_file, "r", encoding="utf-8") as file_handle:
-            raw_data = json.load(file_handle)
-
-    data = normalize_topology_dataset(raw_data)
-
-    logger.info("Connecting to FalkorDB and selecting graph '%s'...", FALKORDB_GRAPH)
-    client = get_falkor_client()
-    graph = client.select_graph(FALKORDB_GRAPH)
-    cypher_count = 0
-
-    if clear_existing:
-        logger.info("Clearing existing graph data...")
-        graph.query("MATCH (n) DETACH DELETE n")
-        cypher_count += 1
-
-    # Ingest observational sources
-    sources = data.get("sources", [])
-    logger.info("Creating %d Source nodes...", len(sources))
-    for source in sources:
-        graph.query(
-            "MERGE (s:Source {id: $id}) "
-            "ON CREATE SET s.name = $name, s.url = $url, s.license = $license "
-            "ON MATCH SET s.name = $name",
-            source,
-        )
-
-    # Ingest locations
-    locations = data.get("locations", [])
-    logger.info("Creating %d Location nodes...", len(locations))
-    for location in locations:
-        graph.query(
-            "CREATE (l:Location { "
-            "  id: $id, "
-            "  name: $name, "
-            "  type: $type, "
-            "  district: $district, "
-            "  lat: $lat, "
-            "  lon: $lon, "
-            "  households: $households "
-            "})",
-            location,
-        )
-
-    # Ingest facilities and attach to locations
-    facilities = data.get("facilities", [])
-    logger.info("Creating %d Facility nodes...", len(facilities))
-    for facility in facilities:
-        graph.query(
-            "MATCH (l:Location {id: $location_id}) "
-            "CREATE (f:Facility { "
-            "  id: $id, "
-            "  name: $name, "
-            "  location_id: $location_id, "
-            "  type: $type, "
-            "  importance_weight: $importance_weight "
-            "}) "
-            "CREATE (f)-[:AT_LOCATION]->(l)",
-            facility,
-        )
-
-    # Ingest road segments, bidirectional topological edges, and initial observations
-    roads = data.get("road_segments") or data.get("roads", [])
-    logger.info("Creating %d RoadSegment nodes and topology edges...", len(roads))
-    for road in roads:
-        raw_status = road.get("status", "unknown")
-        initial_obs = road.get("initial_observation")
-        # Epistemic safety rule: unverified roads cannot default to verified_passable
-        if raw_status == "verified_passable" and not initial_obs:
-            effective_status = "unknown"
-        elif initial_obs and "status" in initial_obs:
-            effective_status = initial_obs["status"]
-        else:
-            effective_status = raw_status
-
-        road_params = {
-            "id": road["id"],
-            "name": road["name"],
-            "u": road["u"],
-            "v": road["v"],
-            "length_km": float(road.get("length_km", 1.0)),
-            "is_bridge": bool(road.get("is_bridge", False)),
-            "status": effective_status,
-            "coordinates_json": json.dumps(road.get("coordinates", [])),
+            "name": _first(entry, "name", "label", "title") or road_id,
+            "u": u,
+            "v": v,
+            "length_km": _first(entry, "length_km", "length", "distance", "weight"),
+            "is_bridge": entry.get("is_bridge"),
+            "status": entry.get("status"),
+            "coordinates": _first(entry, "coordinates", "coords"),
+            "bridges": entry.get("bridges"),
+            "initial_observation": entry.get("initial_observation") or None,
         }
-
-        graph.query(
-            "MATCH (u:Location {id: $u}) "
-            "MATCH (v:Location {id: $v}) "
-            "CREATE (r:RoadSegment { "
-            "  id: $id, "
-            "  name: $name, "
-            "  u: $u, "
-            "  v: $v, "
-            "  length_km: $length_km, "
-            "  is_bridge: $is_bridge, "
-            "  status: $status, "
-            "  coordinates_json: $coordinates_json "
-            "}) "
-            "CREATE (r)-[:CONNECTS]->(u) "
-            "CREATE (r)-[:CONNECTS]->(v) "
-            "CREATE (u)-[:ROAD_TO { "
-            "  road_id: $id, "
-            "  road_name: $name, "
-            "  status: $status, "
-            "  length_km: $length_km, "
-            "  is_bridge: $is_bridge "
-            "}]->(v) "
-            "CREATE (v)-[:ROAD_TO { "
-            "  road_id: $id, "
-            "  road_name: $name, "
-            "  status: $status, "
-            "  length_km: $length_km, "
-            "  is_bridge: $is_bridge "
-            "}]->(u)",
-            road_params,
-        )
-        cypher_count += 1
-
-        for bridge_info in road.get("bridges", []):
-            bridge_id = f"bridge_{bridge_info['name'].replace(' ', '_').replace(',', '_')[:30]}"
-            graph.query(
-                "MATCH (r:RoadSegment {id: $road_id}) "
-                "MERGE (b:Bridge {name: $name}) "
-                "ON CREATE SET b.id = $id, b.status = $status, b.location = $location, "
-                "              b.district = $district, b.lat = $lat, b.lon = $lon "
-                "MERGE (r)-[:INCLUDES_BRIDGE]->(b)",
-                {
-                    "road_id": road["id"],
-                    "id": bridge_id,
-                    "name": bridge_info["name"],
-                    "status": bridge_info.get("status", "unknown"),
-                    "location": bridge_info.get("location", ""),
-                    "district": bridge_info.get("district", ""),
-                    "lat": float(bridge_info.get("lat", 0.0)),
-                    "lon": float(bridge_info.get("lon", 0.0)),
-                },
-            )
-            cypher_count += 1
-
-        if initial_obs:
-            obs_id = f"obs_init_{road['id']}"
-            graph.query(
-                "MATCH (r:RoadSegment {id: $road_id}) "
-                "MATCH (s:Source {id: $source_id}) "
-                "CREATE (o:Observation { "
-                "  id: $obs_id, "
-                "  road_id: $road_id, "
-                "  status: $status, "
-                "  note: $note, "
-                "  timestamp: $timestamp, "
-                "  is_simulated: false "
-                "}) "
-                "CREATE (r)-[:HAS_OBSERVATION]->(o) "
-                "CREATE (o)-[:FROM_SOURCE]->(s)",
-                {
-                    "road_id": road["id"],
-                    "source_id": initial_obs.get("source_id", "src_ndrrma"),
-                    "obs_id": obs_id,
-                    "status": effective_status,
-                    "note": initial_obs.get("note", "Initial observation"),
-                    "timestamp": initial_obs.get("timestamp", datetime.now(timezone.utc).isoformat()),
-                },
-            )
-            cypher_count += 1
-
-    # Ingest surveyed bridge markers
-    bridges = data.get("bridges", [])
-    if bridges:
-        logger.info("Indexing %d surveyed bridge points in FalkorDB...", len(bridges))
-        for bridge in bridges:
-            graph.query(
-                "MERGE (b:Bridge {name: $name}) "
-                "ON CREATE SET b.id = $id, b.status = $status, b.location = $location, "
-                "              b.district = $district, b.lat = $lat, b.lon = $lon",
-                bridge,
-            )
-            cypher_count += 1
-
-    # Record initial episodic memory if present
-    mem_timestamp = datetime.now(timezone.utc).isoformat()
-    if "initial_episodic_memory" in data and data["initial_episodic_memory"]:
-        init_mem = data["initial_episodic_memory"]
-        graph.query(
-            "CREATE (e:EpisodicMemory { "
-            "  id: $id, "
-            "  session_id: $session_id, "
-            "  agent_role: $agent_role, "
-            "  event_type: $event_type, "
-            "  summary: $summary, "
-            "  road_id: $road_id, "
-            "  timestamp: $timestamp "
-            "})",
-            init_mem,
-        )
-        cypher_count += 1
-
-    import_memory = {
-        "id": f"mem_import_{int(datetime.now(timezone.utc).timestamp())}",
-        "session_id": "operator_import",
-        "agent_role": "Field Coordinator",
-        "event_type": "GRAPH_IMPORT",
-        "summary": (
-            f"Imported disaster topology JSON from '{target_name}' into FalkorDB "
-            f"({len(locations)} locations, {len(roads)} roads, {len(bridges)} bridges)."
-        ),
-        "road_id": "",
-        "timestamp": mem_timestamp,
-    }
-    graph.query(
-        "CREATE (e:EpisodicMemory { "
-        "  id: $id, "
-        "  session_id: $session_id, "
-        "  agent_role: $agent_role, "
-        "  event_type: $event_type, "
-        "  summary: $summary, "
-        "  road_id: $road_id, "
-        "  timestamp: $timestamp "
-        "})",
-        import_memory,
     )
-    cypher_count += 1
-
-    logger.info("Computing initial prioritized recon missions...")
-    missions = recompute_missions()
-    logger.info("Computed %d initial reconnaissance missions.", len(missions))
-
-    summary = {
-        "status": "success",
-        "source": target_name,
-        "imported_counts": {
-            "sources": len(sources),
-            "locations": len(locations),
-            "facilities": len(facilities),
-            "road_segments": len(roads),
-            "bridges": len(bridges),
-            "active_missions": len(missions),
-        },
-        "cypher_statements_executed": cypher_count,
-    }
-    logger.info("FalkorDB graph ingestion completed successfully: %s", summary["imported_counts"])
-    return summary
 
 
-def main():
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-    parser = argparse.ArgumentParser(description="Import disaster response dataset into FalkorDB")
-    parser.add_argument("--file", "-f", type=str, default=str(DEFAULT_DATA_FILE), help="Path to dataset JSON file")
-    parser.add_argument("--no-clear", action="store_true", help="Do not clear existing graph data before importing")
-    args = parser.parse_args()
-
-    import_dataset(file_path=Path(args.file), clear_existing=not args.no_clear)
+def _as_text(value: Any) -> str | None:
+    return None if value is None else str(value)
 
 
-if __name__ == "__main__":
-    main()
+def _add_line_endpoints(locations: list[dict[str, Any]], roads: list[dict[str, Any]]) -> None:
+    """Gives a drawn road its missing end points, as junctions at the ends of its line."""
+    known = {location.get("id") for location in locations}
+    for road in roads:
+        line = road.get("coordinates")
+        if not isinstance(line, list) or len(line) < 2:
+            continue
+        for end, point in (("u", line[0]), ("v", line[-1])):
+            end_id = road.setdefault(end, f"{road['id']}_{end}")
+            if end_id not in known:
+                known.add(end_id)
+                locations.append({"id": end_id, "name": end_id, "type": "junction", "lon": point[0], "lat": point[1]})
+
+
+def _infer_facilities(locations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Uses locations that are described as medical. If there are none, there are no facilities."""
+    return [
+        {"id": f"fac_{location['id']}", "name": location["name"], "location_id": location["id"]}
+        for location in locations
+        if str(location.get("type", "")).lower() in FACILITY_TYPES or FACILITY_NAME.search(str(location.get("name")))
+    ]
+
+
+def _with_known_sources(sources: list[dict[str, Any]], roads: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    names = dict(SOURCE_NAMES)
+    for road in roads:
+        source_id = (road.get("initial_observation") or {}).get("source_id")
+        if source_id:
+            names.setdefault(source_id, source_id)
+    declared = {source.get("id") for source in sources}
+    return sources + [{"id": key, "name": name} for key, name in names.items() if key not in declared]
+
+
+# Writing
+
+
+def initial_status(road: RoadRecord) -> RoadStatus:
+    """A road starts as passable only if a source that inspects roads physically said so."""
+    observation = road.initial_observation
+    status = (observation and observation.status) or road.status
+    if status == "verified_passable" and (observation is None or observation.source_id not in VERIFYING_SOURCES):
+        return "unknown"
+    return status
+
+
+def _write_dataset(dataset: Dataset) -> None:
+    timestamp = utc_now()
+    _write_all("CREATE (:Source {id: x.id, name: x.name, url: x.url, license: x.license})", dataset.sources)
+    _write_all(
+        "CREATE (:Location {id: x.id, name: x.name, type: x.type, district: x.district, "
+        "  lat: x.lat, lon: x.lon, households: x.households})",
+        dataset.locations,
+    )
+    _write_all(
+        "MATCH (l:Location {id: x.location_id}) "
+        "CREATE (:Facility {id: x.id, name: x.name, location_id: x.location_id, type: x.type, "
+        "  importance_weight: x.importance_weight})-[:AT_LOCATION]->(l)",
+        dataset.facilities,
+    )
+    # A bridge may be listed on its own and on a road. The standalone survey entry wins.
+    _write_all(
+        "MERGE (b:Bridge {name: x.name}) ON CREATE SET b.id = x.id, b.status = x.status, "
+        "  b.location = x.location, b.district = x.district, b.lat = x.lat, b.lon = x.lon",
+        [
+            {**bridge.model_dump(), "id": bridge.id or new_id("bridge")}
+            for bridge in [*dataset.bridges, *(b for road in dataset.road_segments for b in road.bridges)]
+        ],
+    )
+
+    locations = {location.id: location for location in dataset.locations}
+    roads, observations = [], []
+    for road in dataset.road_segments:
+        status = initial_status(road)
+        ends = [[locations[end].lon, locations[end].lat] for end in (road.u, road.v)]
+        roads.append(
+            {
+                **road.model_dump(include={"id", "name", "u", "v", "length_km", "is_bridge"}),
+                "status": status,
+                "coordinates_json": json.dumps(road.coordinates if len(road.coordinates) > 1 else ends),
+                "bridges": [bridge.name for bridge in road.bridges],
+            }
+        )
+        if road.initial_observation:
+            observations.append(
+                {
+                    "id": f"obs_init_{road.id}",
+                    "road_id": road.id,
+                    "source_id": road.initial_observation.source_id,
+                    "status": status,
+                    "note": road.initial_observation.note,
+                    "timestamp": road.initial_observation.timestamp or timestamp,
+                }
+            )
+
+    # Each road is a node, for evidence, and a pair of edges, for path finding.
+    _write_all(
+        "MATCH (u:Location {id: x.u}) MATCH (v:Location {id: x.v}) "
+        "CREATE (r:RoadSegment {id: x.id, name: x.name, u: x.u, v: x.v, length_km: x.length_km, "
+        "  is_bridge: x.is_bridge, status: x.status, coordinates_json: x.coordinates_json}) "
+        "CREATE (r)-[:CONNECTS]->(u) CREATE (r)-[:CONNECTS]->(v) "
+        "CREATE (u)-[:ROAD_TO {road_id: x.id, road_name: x.name, status: x.status, "
+        "  length_km: x.length_km, is_bridge: x.is_bridge}]->(v) "
+        "CREATE (v)-[:ROAD_TO {road_id: x.id, road_name: x.name, status: x.status, "
+        "  length_km: x.length_km, is_bridge: x.is_bridge}]->(u)",
+        roads,
+    )
+    _write_all(
+        "MATCH (r:RoadSegment {id: x.id}) UNWIND x.bridges AS name MATCH (b:Bridge {name: name}) "
+        "MERGE (r)-[:INCLUDES_BRIDGE]->(b)",
+        [{"id": road["id"], "bridges": road["bridges"]} for road in roads if road["bridges"]],
+    )
+    _write_all(
+        "MATCH (r:RoadSegment {id: x.road_id}) MATCH (s:Source {id: x.source_id}) "
+        "CREATE (o:Observation {id: x.id, road_id: x.road_id, status: x.status, note: x.note, "
+        "  timestamp: x.timestamp, is_simulated: false}) "
+        "CREATE (r)-[:HAS_OBSERVATION]->(o) CREATE (o)-[:FROM_SOURCE]->(s)",
+        observations,
+    )
+    if dataset.building_damage_summary:
+        run_query(
+            "CREATE (:BuildingSurvey {summary_json: $summary})",
+            {"summary": json.dumps(dataset.building_damage_summary)},
+        )
+
+
+def _write_all(statement: str, records: list[Any]) -> None:
+    if records:
+        rows = [record if isinstance(record, dict) else record.model_dump() for record in records]
+        run_query(f"UNWIND $rows AS x {statement}", {"rows": rows})

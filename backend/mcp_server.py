@@ -1,237 +1,153 @@
-"""Badi Disaster Response Graph Agent - Model Context Protocol (MCP) Server.
+"""Model Context Protocol server: exposes the graph tools to external agents over stdio.
 
-Exposes FalkorDB connected graph tools, episodic/procedural memory,
-and dynamic topological algorithms to external agent runners via MCP.
+Run with: python -m backend.mcp_server
 """
 
 import json
-import os
-import sys
-from typing import Optional
-
-# Ensure project root is on sys.path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+import logging
+from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from backend.missions import get_ranked_missions
-from backend.queries import (
-    add_observation_and_sync,
-    classify_settlement_access,
-    find_route_between,
-    get_bridge_damage_summary,
-    get_decision_chain,
-    get_episodic_memories,
-    get_on_site_facilities,
-    get_road_evidence,
-    resolve_road_id,
-    resolve_settlement_id,
-)
+from backend.agent import tools
+from backend.errors import NotFoundError
+from backend.models import RoadStatus
+from backend.services.observations import record_observation
+from backend.services.resolver import Catalog
 
 server = FastMCP(
     name="badi-falkordb-mcp",
-    instructions="FalkorDB Connected Disaster Graph Tools & Multi-Agent Memory Server for Trishuli Flood Corridor",
+    instructions=(
+        "Flood route intelligence for Nepal's Trishuli corridor. Roads marked unknown or disputed are not safe. "
+        "Reports filed here are unverified: they cannot mark a road as passable."
+    ),
 )
 
-# Standard Disaster Response Procedural Playbooks
-PROCEDURAL_PLAYBOOKS = {
+PLAYBOOKS: dict[str, dict[str, Any]] = {
     "bridge_washout": {
         "id": "SOP-BRIDGE-WASHOUT",
         "name": "River Crossing Structural Severance Protocol",
         "trigger": "Bridge confirmed washed out or submerged in high-velocity flood",
         "required_role": "Field Coordinator",
         "steps": [
-            "1. Sever associated RoadSegment edge in active FalkorDB routing topology.",
-            "2. Execute analyze_road_impact to identify upstream and downstream isolated settlements.",
-            "3. Compute cut-edge betweenness centrality and promote alternate mountain feeders to Priority Recon Missions.",
-            "4. Log EpisodicMemory with affected road, trigger timestamp, and tenant scope.",
+            "1. Report the road as blocked with record_road_observation.",
+            "2. Run analyze_road_impact to find settlements whose healthcare access gets worse.",
+            "3. Check get_active_recon_missions for the alternate roads scouts should verify first.",
         ],
-        "verification_criteria": "Physical drone or ground scout confirmation required to restore passability.",
+        "verification_criteria": "A ground scout or NDRRMA must confirm before the road is passable again.",
     },
     "isolated_community": {
         "id": "SOP-ISOLATED-COMMUNITY",
         "name": "Zero-Lifeline Settlement Emergency Triage",
-        "trigger": "Settlement classified as ISOLATED_ON_MAP (no non-blocked route to hospital)",
+        "trigger": "Settlement classified as ISOLATED_ON_MAP (every mapped route to healthcare is blocked)",
         "required_role": "Route Analyst",
         "steps": [
-            "1. Query on-site health posts to evaluate immediate medical stabilization capacity.",
-            "2. Identify the closest unverified road segment whose verification restores hospital transit.",
-            "3. Issue urgent Reconnaissance Mission with maximum priority weighting (>80.0/100).",
-            "4. Alert humanitarian relief coordinators with household count and emergency coordinates.",
+            "1. Run trace_settlement_access to see any on-site health post.",
+            "2. Run inspect_road on the blocked roads around the settlement and check how recent the reports are.",
+            "3. Alert relief coordinators with the household count.",
         ],
-        "verification_criteria": "Requires continuous monitoring until verified passable bypass is established.",
+        "verification_criteria": "Keep monitoring until a verified passable route exists.",
     },
     "conflicting_reports": {
         "id": "SOP-CONTESTED-REPORT",
-        "name": "Epistemic Conflict & Disputed Corridor Protocol",
-        "trigger": "Conflicting passability observations received from unverified sources",
-        "required_role": "GuardrailEnforcer",
+        "name": "Disputed Corridor Protocol",
+        "trigger": "Field reports about one road contradict each other",
+        "required_role": "Field Coordinator",
         "steps": [
-            "1. Enforce safety rule: mark corridor status as 'disputed' to prevent premature ambulance dispatch.",
-            "2. Preserve all conflicting observations in the (r)-[:HAS_OBSERVATION]->(o) graph chain.",
-            "3. Retain existing mission priority queue without promoting unverified claims.",
-            "4. Await authoritative field scout or operator override with recorded provenance.",
+            "1. Treat the road as unusable while it is disputed.",
+            "2. Run explain_decision_chain to see who reported what.",
+            "3. Wait for an authoritative report from a field scout or NDRRMA.",
         ],
-        "verification_criteria": "Only physical ground scout or official NDRRMA override can resolve dispute.",
+        "verification_criteria": "Only a ground scout or an NDRRMA override can settle a dispute.",
     },
 }
 
 
-@server.tool(
-    name="find_route_between",
-    description="Computes connected road routes between any two settlements or hubs in the Trishuli flood corridor in FalkorDB, returning verified passable paths, unverified segments, and active bottlenecks.",
-)
-def tool_find_route_between(origin: str, destination: str) -> str:
-    route_result = find_route_between(origin, destination)
-    return json.dumps(route_result, indent=2)
+def _to_json(value: Any) -> str:
+    return json.dumps(value, indent=2, ensure_ascii=False)
 
 
-@server.tool(
-    name="trace_settlement_access",
-    description="Evaluates on-site clinic vs regional hospital access through verified and potential paths for a settlement in FalkorDB.",
-)
-def tool_trace_settlement_access(settlement_name_or_id: str) -> str:
-    settlement_id, settlement_name, candidates = resolve_settlement_id(settlement_name_or_id)
-    if not settlement_id:
-        return json.dumps({
-            "status": "unresolved",
-            "error": f"Settlement '{settlement_name_or_id}' could not be identified in FalkorDB.",
-            "available_candidates": candidates,
-        }, indent=2)
-
-    on_site = get_on_site_facilities(settlement_id)
-    state, reason, verified_paths, potential_paths = classify_settlement_access(settlement_id)
-    return json.dumps({
-        "settlement_id": settlement_id,
-        "settlement_name": settlement_name,
-        "access_state": state,
-        "access_reason": reason,
-        "on_site_facilities": on_site,
-        "verified_paths": [p.model_dump() for p in verified_paths],
-        "potential_paths": [p.model_dump() for p in potential_paths],
-    }, indent=2)
+@server.tool()
+def find_route_between(origin: str, destination: str) -> str:
+    """Finds road routes between two places, separating verified, unverified and blocked ones."""
+    return _to_json(tools.find_route_between(origin, destination))
 
 
-@server.tool(
-    name="query_bridge_damage",
-    description="Returns live bridge damage status counts (Washed out, Damaged, Intact) from surveyed flood infrastructure in FalkorDB.",
-)
-def tool_query_bridge_damage() -> str:
-    bridge_summary = get_bridge_damage_summary()
-    return json.dumps(bridge_summary, indent=2)
+@server.tool()
+def trace_settlement_access(settlement: str) -> str:
+    """Reports whether a settlement can reach a healthcare facility, and over which roads."""
+    return _to_json(tools.trace_settlement_access(settlement))
 
 
-@server.tool(
-    name="analyze_road_impact",
-    description="Calculates the topological blast radius (number of settlements and households cut off from healthcare hubs) if a road corridor is blocked.",
-)
-def tool_analyze_road_impact(road_name_or_id: str) -> str:
-    road_id, road_name, candidates = resolve_road_id(road_name_or_id)
-    if not road_id:
-        return json.dumps({
-            "status": "unresolved",
-            "error": f"Road corridor '{road_name_or_id}' could not be identified.",
-            "available_candidates": candidates,
-        }, indent=2)
-    road_evidence = get_road_evidence(road_id)
-    return json.dumps({
-        "road_id": road_id,
-        "road_name": road_name,
-        "status": road_evidence["road"].status,
-        "affected_settlements": road_evidence["affected_settlements"],
-        "total_households_affected": sum(s.get("households", 0) for s in road_evidence["affected_settlements"]),
-    }, indent=2)
+@server.tool()
+def query_bridge_damage() -> str:
+    """Counts surveyed bridges by damage status."""
+    return _to_json(tools.query_bridge_damage())
 
 
-@server.tool(
-    name="explain_decision_chain",
-    description="Traces people (field scouts), observations, episodic memories, and governing humanitarian missions connected to a road corridor in FalkorDB.",
-)
-def tool_explain_decision_chain(road_name_or_id: str) -> str:
-    road_id, _, candidates = resolve_road_id(road_name_or_id)
-    if not road_id:
-        return json.dumps({
-            "status": "unresolved",
-            "error": f"Road corridor '{road_name_or_id}' could not be identified.",
-            "available_candidates": candidates,
-        }, indent=2)
-    chain = get_decision_chain(road_id)
-    return json.dumps(chain, indent=2)
+@server.tool()
+def analyze_road_impact(road: str) -> str:
+    """Lists the settlements whose healthcare access gets worse if a road is closed."""
+    return _to_json(tools.analyze_road_impact(road))
 
 
-@server.tool(
-    name="get_active_recon_missions",
-    description="Retrieves active field reconnaissance missions ranked by cut-edge topological bottleneck centrality in FalkorDB.",
-)
-def tool_get_active_recon_missions() -> str:
-    missions = get_ranked_missions()
-    return json.dumps([m.model_dump() for m in missions], indent=2)
+@server.tool()
+def inspect_road(road: str) -> str:
+    """Returns a road's status, field reports and dependent settlements."""
+    return _to_json(tools.inspect_road(road))
 
 
-@server.tool(
-    name="recall_episodic_memory",
-    description="Retrieves persistent episodic memory records from FalkorDB, optionally filtered by road or tenant.",
-)
-def tool_recall_episodic_memory(limit: int = 10, road_id: Optional[str] = None) -> str:
-    memories = get_episodic_memories(limit=limit, road_id=road_id)
-    return json.dumps([m.model_dump() for m in memories], indent=2)
+@server.tool()
+def explain_decision_chain(road: str) -> str:
+    """Traces the sources, reports, decisions and missions connected to a road."""
+    return _to_json(tools.explain_decision_chain(road))
 
 
-@server.tool(
-    name="record_road_observation",
-    description="Submits a field observation to FalkorDB, resolving status according to epistemic safety rules and triggering mission re-ranking.",
-)
-def tool_record_road_observation(
-    road_name_or_id: str,
-    status: str,
-    note: str,
-    source: str = "mcp_scout",
-    override: bool = False,
-) -> str:
-    road_id, road_name, candidates = resolve_road_id(road_name_or_id)
-    if not road_id:
-        return json.dumps({
-            "status": "unresolved",
-            "error": f"Road corridor '{road_name_or_id}' could not be identified.",
-            "available_candidates": candidates,
-        }, indent=2)
-
-    observation_result = add_observation_and_sync(
-        road_id=road_id,
-        reported_status=status,
-        note=note,
-        source_id=source,
-        override=override,
-        session_id="mcp_session",
-        agent_role="Field Coordinator",
-    )
-    return json.dumps({
-        "road_id": road_id,
-        "road_name": road_name,
-        "recorded_status": status,
-        "resolved_network_status": observation_result["new_status"],
-        "reason": observation_result["resolution_reason"],
-        "active_missions_count": observation_result["missions_count"],
-    }, indent=2)
+@server.tool()
+def get_active_recon_missions() -> str:
+    """Lists reconnaissance missions, highest priority first."""
+    return _to_json(tools.get_active_recon_missions())
 
 
-@server.tool(
-    name="get_procedural_playbook",
-    description="Retrieves standard disaster triage SOP playbooks stored in FalkorDB procedural memory (e.g. 'bridge_washout', 'isolated_community', 'conflicting_reports').",
-)
-def tool_get_procedural_playbook(trigger_condition: str) -> str:
-    key = trigger_condition.lower().strip()
-    for playbook_key, playbook in PROCEDURAL_PLAYBOOKS.items():
-        if playbook_key in key or key in playbook_key or key in playbook["name"].lower():
-            return json.dumps(playbook, indent=2)
-    return json.dumps({
-        "status": "not_found",
-        "message": f"No playbook matched '{trigger_condition}'. Available SOPs: {list(PROCEDURAL_PLAYBOOKS.keys())}",
-    }, indent=2)
+@server.tool()
+def recall_episodic_memory(limit: int = 10) -> str:
+    """Returns the most recent logged events."""
+    return _to_json(tools.recall_episodic_memory(limit))
+
+
+@server.tool()
+def record_road_observation(road: str, status: RoadStatus, note: str, reporter: str = "external agent") -> str:
+    """Files an unverified road report.
+
+    It can mark a road blocked or disputed. A passability claim is logged, but the road keeps
+    its status until a field scout confirms it.
+    """
+    match = Catalog.load().resolve_road(road)
+    if not match.id:
+        return _to_json({"status": "unresolved", "candidates": match.candidates})
+    try:
+        result = record_observation(
+            match.id,
+            status,
+            f"{note[:900]} (reported by {reporter[:80]})",
+            "src_mcp_agent",
+            session_id="mcp_session",
+        )
+    except NotFoundError as exc:
+        return _to_json({"status": "unresolved", "message": str(exc)})
+    return _to_json({"status": "ok", "road_name": match.name, **result.model_dump()})
+
+
+@server.tool()
+def get_procedural_playbook(situation: str) -> str:
+    """Returns a response checklist: bridge_washout, isolated_community or conflicting_reports."""
+    key = situation.lower().strip().replace(" ", "_")
+    if key in PLAYBOOKS:
+        return _to_json(PLAYBOOKS[key])
+    return _to_json({"status": "not_found", "available": list(PLAYBOOKS)})
 
 
 if __name__ == "__main__":
-    import asyncio
-
-    print("Starting Badi MCP Server over stdio...", file=sys.stderr)
-    asyncio.run(server.run_stdio_async())
+    # stdout carries the protocol, so logging must stay on stderr.
+    logging.basicConfig(level=logging.INFO)
+    server.run(transport="stdio")

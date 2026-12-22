@@ -1,0 +1,10 @@
+* text=auto eol=lf
+
+*.gpkg binary
+*.pmtiles binary
+*.png binary
+*.jpg binary
+
+uv.lock linguist-generated
+package-lock.json linguist-generated
+data/** linguist-vendored

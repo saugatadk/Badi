@@ -1,0 +1,379 @@
+:root {
+  color-scheme: dark;
+
+  --ink: #10171a;
+  --surface: rgb(16 23 26 / 0.86);
+  --raised: rgb(255 255 255 / 0.07);
+  --raised-strong: rgb(255 255 255 / 0.13);
+  --line: rgb(255 255 255 / 0.12);
+  --text: #eef1ec;
+  --muted: #aab5b1;
+
+  /* The only colours in the interface. Each one means a status. Map copies are in map/style.ts. */
+  --passable: #5fd3a2;
+  --blocked: #ff6a5c;
+  --unknown: #f2b84b;
+  --disputed: #c79bff;
+
+  --radius: 10px;
+  --radius-small: 6px;
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+
+  font:
+    400 15px / 1.5 Mukta,
+    system-ui,
+    sans-serif;
+  color: var(--text);
+  background: var(--ink);
+  -webkit-font-smoothing: antialiased;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body,
+h1,
+h2,
+h3,
+h4,
+p,
+ul,
+ol,
+dl,
+dd,
+fieldset {
+  margin: 0;
+  padding: 0;
+}
+
+ul,
+ol {
+  list-style: none;
+}
+
+fieldset {
+  min-width: 0;
+  border: 0;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+h2 {
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+h3 {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+code,
+pre {
+  font:
+    400 12px / 1.55 "IBM Plex Mono",
+    ui-monospace,
+    monospace;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  padding: 5px 12px;
+  border: 0;
+  border-radius: var(--radius-small);
+  background: var(--raised);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background 150ms ease,
+    transform 200ms var(--ease);
+}
+
+button:hover {
+  background: var(--raised-strong);
+}
+
+button:active {
+  transform: scale(0.97);
+  transition: transform 80ms ease-out;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+  transform: none;
+}
+
+button.primary {
+  background: var(--text);
+  color: var(--ink);
+}
+
+button.primary:hover {
+  background: #fff;
+}
+
+button.danger {
+  background: var(--blocked);
+  color: var(--ink);
+}
+
+button.link,
+a {
+  padding: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: rgb(255 255 255 / 0.35);
+  text-underline-offset: 3px;
+}
+
+button.link:hover,
+a:hover {
+  text-decoration-color: currentColor;
+}
+
+:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+input:not([type="checkbox"], [type="radio"]),
+select,
+textarea {
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+  background: rgb(0 0 0 / 0.25);
+}
+
+option {
+  background: var(--ink);
+}
+
+textarea {
+  resize: vertical;
+}
+
+::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--text);
+}
+
+summary {
+  cursor: pointer;
+}
+
+.surface {
+  background: var(--surface);
+  backdrop-filter: blur(20px) saturate(160%);
+  border: 1px solid transparent;
+  border-top-color: rgb(255 255 255 / 0.14);
+  border-radius: var(--radius);
+  box-shadow: 0 8px 30px rgb(0 0 0 / 0.35);
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.error {
+  color: var(--blocked);
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+
+.status.verified_passable,
+.status.reachable,
+.status.intact {
+  color: var(--passable);
+}
+
+.status.blocked,
+.status.cut-off,
+.status.washed-out {
+  color: var(--blocked);
+}
+
+.status.unknown,
+.status.unconfirmed,
+.status.damaged {
+  color: var(--unknown);
+}
+
+.status.disputed {
+  color: var(--disputed);
+}
+
+.field {
+  display: grid;
+  gap: 4px;
+  font-weight: 500;
+}
+
+/* A row of mutually exclusive options */
+.choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.choices legend {
+  margin-bottom: 4px;
+  font-weight: 500;
+}
+
+.choices label {
+  padding: 4px 11px;
+  border-radius: var(--radius-small);
+  background: var(--raised);
+  cursor: pointer;
+}
+
+.choices label:hover {
+  background: var(--raised-strong);
+}
+
+.choices label:has(:checked) {
+  background: var(--text);
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.choices label:has(:focus-visible) {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+.choices input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.choices span {
+  opacity: 0.7;
+}
+
+dialog {
+  width: min(420px, calc(100vw - 32px));
+  margin: auto;
+  padding: 22px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: #182124;
+  color: inherit;
+  box-shadow: 0 24px 80px rgb(0 0 0 / 0.6);
+  animation: appear 250ms var(--ease);
+}
+
+dialog::backdrop {
+  background: rgb(0 0 0 / 0.5);
+}
+
+dialog,
+dialog form {
+  row-gap: 14px;
+}
+
+dialog[open],
+dialog form {
+  display: grid;
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.toasts {
+  position: fixed;
+  z-index: 20;
+  bottom: 24px;
+  left: 50%;
+  display: grid;
+  gap: 8px;
+  width: max-content;
+  max-width: min(440px, calc(100vw - 32px));
+  translate: -50% 0;
+}
+
+.toast {
+  padding: 9px 16px;
+  border-radius: var(--radius);
+  background: var(--text);
+  color: var(--ink);
+  font-weight: 500;
+  box-shadow: 0 8px 30px rgb(0 0 0 / 0.4);
+  animation: appear 250ms var(--ease);
+}
+
+.toast.error {
+  background: var(--blocked);
+}
+
+@keyframes appear {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    transition-duration: 1ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --surface: var(--ink);
+  }
+
+  .surface {
+    backdrop-filter: none;
+  }
+}

@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.14"]
+    services:
+      falkordb:
+        image: falkordb/falkordb:6.4.0
+        ports: ["6379:6379"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+      - name: Wait for FalkorDB
+        run: timeout 60 bash -c 'until uv run python -c "from backend.graph import ping; ping()" 2>/dev/null; do sleep 1; done'
+      - run: uv run pytest --cov --cov-fail-under=85
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+
+  app:
+    name: App starts and serves the UI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      falkordb:
+        image: falkordb/falkordb:6.4.0
+        ports: ["6379:6379"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci && npm run build
+        working-directory: frontend
+      - run: uv sync --locked --no-dev
+      - name: Load the sample network
+        run: timeout 60 bash -c 'until uv run --no-dev python -m scripts.seed_falkordb; do sleep 1; done'
+      - name: Start the server and request the page, the API and a map tile range
+        run: |
+          uv run --no-dev uvicorn backend.main:app --port 8000 &
+          curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:8000/api/health
+          curl --fail --silent --show-error http://127.0.0.1:8000/ | grep 'id="root"'
+          curl --fail --silent --show-error http://127.0.0.1:8000/api/network | grep --quiet '"is_empty":false'
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' --range 0-99 http://127.0.0.1:8000/hot_flood_npl.pmtiles)" = 206

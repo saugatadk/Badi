@@ -10,7 +10,7 @@ dependencies = [
     "fastapi>=0.168,<1",
     "google-genai>=3.12,<4",
     # 2.x renamed FastMCP and changed other server APIs.
-    "mcp>=1.30,<2",
+    "mcp>=1.30,<3",
     "pydantic>=2.14,<3",
     "python-dotenv>=1.2.2,<2",
     "redis>=7,<9",
